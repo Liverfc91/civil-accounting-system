@@ -1,0 +1,170 @@
+==================================================
+คู่มือการตั้งค่าความปลอดภัยและระบบสำรองข้อมูล (Phase 2)
+ระบบบริหารจัดการการเงิน แผนกวิชาโยธา
+==================================================
+
+ใน Phase 2 นี้ เราจะเน้นไปที่ความถูกต้องของข้อมูล (Data Integrity) และการป้องกันข้อมูลสูญหาย โดยการปรับปรุง Google Apps Script ให้มีความสามารถมากขึ้น
+
+--------------------------------------------------
+1. โค้ด Google Apps Script ฉบับสมบูรณ์ (Production Ready)
+--------------------------------------------------
+ให้คุณคัดลอกโค้ดด้านล่างนี้ไปวางทับโค้ดเดิมใน Google Apps Script ของคุณทั้งหมด:
+
+/**
+ * 🔴 ตั้งค่า Token ให้ตรงกับในไฟล์ HTML 🔴
+ */
+const SECRET_TOKEN = "civil_dept_secret_2024";
+
+/**
+ * ฟังก์ชันสำหรับรับข้อมูล (GET) - ใช้ดึงข้อมูลมาแสดงผล
+ */
+function doGet(e) {
+  var token = e.parameter.token;
+  if (token !== SECRET_TOKEN) {
+    return createResponse({status: "error", message: "Unauthorized"}, 401);
+  }
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName("Transactions");
+    var configSheet = ss.getSheetByName("Config");
+    
+    // สร้าง Sheet ถ้ายังไม่มี
+    if (!sheet) sheet = ss.insertSheet("Transactions");
+    if (!configSheet) configSheet = ss.insertSheet("Config");
+
+    var data = sheet.getDataRange().getValues();
+    var transactions = [];
+    
+    // แปลงข้อมูลจาก Sheet เป็น JSON (เริ่มบรรทัดที่ 2 ข้าม Header)
+    for (var i = 1; i < data.length; i++) {
+      transactions.push({
+        id: data[i][0],
+        date: data[i][1],
+        type: data[i][2],
+        details: data[i][3],
+        category: data[i][4],
+        amount: parseFloat(data[i][5])
+      });
+    }
+
+    var budget = configSheet.getRange("A1").getValue() || 0;
+
+    return createResponse({
+      status: "success",
+      transactions: transactions,
+      budget: budget
+    });
+  } catch (err) {
+    return createResponse({status: "error", message: err.toString()}, 500);
+  }
+}
+
+/**
+ * ฟังก์ชันสำหรับบันทึกข้อมูล (POST) - ใช้เพิ่ม/แก้ไข/ลบ
+ */
+function doPost(e) {
+  try {
+    var requestData = JSON.parse(e.postData.contents);
+    if (requestData.token !== SECRET_TOKEN) {
+      return createResponse({status: "error", message: "Unauthorized"}, 401);
+    }
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName("Transactions");
+    var configSheet = ss.getSheetByName("Config");
+    var action = requestData.action;
+
+    if (action === "addTransaction") {
+      var t = requestData.transaction;
+      sheet.appendRow([t.id, t.date, t.type, t.details, t.category, t.amount]);
+    } 
+    else if (action === "editTransaction") {
+      var t = requestData.transaction;
+      var data = sheet.getDataRange().getValues();
+      for (var i = 1; i < data.length; i++) {
+        if (data[i][0].toString() === t.id.toString()) {
+          sheet.getRange(i + 1, 1, 1, 6).setValues([[t.id, t.date, t.type, t.details, t.category, t.amount]]);
+          break;
+        }
+      }
+    } 
+    else if (action === "deleteTransaction") {
+      var id = requestData.id;
+      var data = sheet.getDataRange().getValues();
+      for (var i = 1; i < data.length; i++) {
+        if (data[i][0].toString() === id.toString()) {
+          sheet.deleteRow(i + 1);
+          break;
+        }
+      }
+    } 
+    else if (action === "saveBudget") {
+      configSheet.getRange("A1").setValue(requestData.budget);
+    }
+
+    return createResponse({status: "success"});
+  } catch (err) {
+    return createResponse({status: "error", message: err.toString()}, 500);
+  }
+}
+
+/**
+ * ฟังก์ชันสำรองข้อมูลอัตโนมัติ (Auto-Backup)
+ * ให้ตั้งค่า Trigger ให้รันฟังก์ชันนี้ทุกสัปดาห์
+ */
+function autoBackupData() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sourceSheet = ss.getSheetByName("Transactions");
+  if (!sourceSheet) return;
+
+  var dateStr = Utilities.formatDate(new Date(), "GMT+7", "yyyy-MM-dd");
+  var backupName = "Backup_" + dateStr;
+  
+  // ลบ Backup เก่าถ้าชื่อซ้ำ
+  var oldBackup = ss.getSheetByName(backupName);
+  if (oldBackup) ss.deleteSheet(oldBackup);
+  
+  var backupSheet = sourceSheet.copyTo(ss);
+  backupSheet.setName(backupName);
+  
+  // (เลือกเสริม) เก็บเฉพาะ 4 Backup ล่าสุดเพื่อไม่ให้ไฟล์หนักเกินไป
+  var allSheets = ss.getSheets();
+  var backupSheets = allSheets.filter(s => s.getName().startsWith("Backup_"));
+  if (backupSheets.length > 4) {
+    ss.deleteSheet(backupSheets[0]); // ลบตัวที่เก่าที่สุด
+  }
+}
+
+/**
+ * Helper: สร้าง JSON Response
+ */
+function createResponse(data, code) {
+  return ContentService.createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+--------------------------------------------------
+2. วิธีตั้งค่าระบบสำรองข้อมูลอัตโนมัติ (Triggers)
+--------------------------------------------------
+เพื่อให้ระบบทำการสำรองข้อมูลให้คุณเองโดยไม่ต้องกดมือ:
+
+1. ในหน้า Google Apps Script ให้มองหาเมนูรูป "นาฬิกา" (Triggers) ทางด้านซ้ายมือ
+2. กดปุ่ม "+ Add Trigger" (เพิ่มทริกเกอร์) ที่มุมขวาล่าง
+3. ตั้งค่าดังนี้:
+   - Choose which function to run: เลือก "autoBackupData"
+   - Select event source: เลือก "Time-driven" (ตามเวลา)
+   - Select type of time based trigger: เลือก "Week timer" (รายสัปดาห์)
+   - Select day of week: เลือกวันตามใจชอบ (เช่น ทุกวันอาทิตย์)
+   - Select time of day: เลือกช่วงเวลา (เช่น เที่ยงคืนถึงตี 1)
+4. กด Save (บันทึก) 
+
+--------------------------------------------------
+3. สิ่งที่คุณจะเห็นในหน้าเว็บ (UI Update)
+--------------------------------------------------
+- แถบ Navbar ด้านบนจะแสดงสถานะ "ซิงค์ล่าสุด: [เวลา]" สีเขียวเมื่อบันทึกสำเร็จ
+- หากมีการเชื่อมต่อที่ผิดพลาด หรือ Token ไม่ตรง แถบสถานะจะเป็นสีแดง "ซิงค์ล้มเหลว" เพื่อให้คุณทราบทันที
+- ระบบจะมีการกระพริบไฟสีฟ้าขณะกำลังส่งข้อมูลไปยัง Cloud
+
+เพียงเท่านี้ ข้อมูลบัญชีของคุณก็จะมีความปลอดภัยและมีระบบสำรองข้อมูลที่ไว้ใจได้ใน Phase 2 ครับ
+==================================================
