@@ -1292,16 +1292,37 @@
             expense: ['วัสดุฝึก/วัสดุก่อสร้าง', 'ครุภัณฑ์', 'ค่าซ่อมบำรุง', 'ค่าใช้สอย', 'ค่าจ้างชั่วคราว', 'อื่นๆ']
         };
 
-        const PIN_HASH = "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
-        const DEFAULT_AUTH_TOKEN = "civil_dept_secret_2024";
+        // PIN เริ่มต้น (1234) ใช้เฉพาะเครื่องที่ยังไม่เคยเปลี่ยน PIN — เปลี่ยนได้ที่ ตั้งค่าระบบ > เปลี่ยน PIN
+        const DEFAULT_PIN_HASH = "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
+        const PIN_HASH_KEY = 'civil_dept_pin_hash';
+        // Token เดิม: ใช้ย้ายค่าให้เครื่องที่ยังไม่เคยตั้ง Token เท่านั้น
+        // หลังรัน setNewSecretToken() ใน Apps Script แล้ว ค่านี้จะใช้เชื่อมต่อไม่ได้อีก (ไม่เป็นความลับแล้ว)
+        const LEGACY_AUTH_TOKEN = "civil_dept_secret_2024";
         const DEFAULT_GOOGLE_SCRIPT_URL = "https://purple-bar-1d13.ton-civil88.workers.dev/";
+
+        // ย้ายครั้งเดียว: เครื่องที่เคยพึ่ง Token เริ่มต้นในโค้ด ให้เก็บไว้ในเครื่อง เพื่อให้ซิงค์ต่อได้เหมือนเดิม
+        if (!localStorage.getItem('civil_dept_auth_token') && !localStorage.getItem('civil_dept_token_migrated')) {
+            localStorage.setItem('civil_dept_auth_token', LEGACY_AUTH_TOKEN);
+        }
+        localStorage.setItem('civil_dept_token_migrated', '1');
 
         function getCloudUrl() {
             return (localStorage.getItem('civil_dept_cloud_url') || DEFAULT_GOOGLE_SCRIPT_URL).trim();
         }
 
         function getAuthToken() {
-            return (localStorage.getItem('civil_dept_auth_token') || DEFAULT_AUTH_TOKEN).trim();
+            return (localStorage.getItem('civil_dept_auth_token') || '').trim();
+        }
+
+        // อ่านข้อมูลทั้งหมดจาก Cloud ผ่าน POST (Token ไม่อยู่ใน URL)
+        // ถ้า Apps Script ยังเป็นรุ่นเก่าที่ไม่รู้จัก getData จะถอยกลับไปใช้ GET แบบเดิมอัตโนมัติ
+        async function fetchCloudData(cloudUrl, authToken) {
+            const res = await fetch(cloudUrl, { method: 'POST', body: JSON.stringify({ action: 'getData', token: authToken }) });
+            if (res.ok) {
+                const data = await res.clone().json().catch(() => null);
+                if (!(data && data.status === 'error' && /unknown action/i.test(data.message || ''))) return res;
+            }
+            return fetch(`${cloudUrl}?token=${encodeURIComponent(authToken)}`);
         }
 
         function normalizeDateValue(value) {
@@ -1417,22 +1438,102 @@
             } catch (e) { return null; }
         }
 
+        // รายการข้อมูลทั้งหมดที่เข้ารหัสเก็บในเครื่อง (ใช้ร่วมกันระหว่างบันทึกปกติและเปลี่ยน PIN)
+        function getLocalPayloads() {
+            return [
+                ['civil_dept_transactions_enc', transactions],
+                ['civil_dept_budget_enc', monthlyBudget],
+                ['civil_dept_categories_enc', categories],
+                ['civil_dept_metadata_enc', transactionMetadata],
+                ['civil_dept_budget_plans_enc', budgetPlans],
+                ['civil_dept_audit_logs_enc', auditLogs],
+                ['civil_dept_system_config_enc', systemConfig],
+                ['civil_dept_sync_queue_enc', syncQueue],
+                ['civil_dept_failed_sync_enc', failedSyncQueue]
+            ];
+        }
+
         function saveToLocal() {
             if (!userPin) return;
             try {
-                localStorage.setItem('civil_dept_transactions_enc', encryptData(transactions));
-                localStorage.setItem('civil_dept_budget_enc', encryptData(monthlyBudget));
-                localStorage.setItem('civil_dept_categories_enc', encryptData(categories));
-                localStorage.setItem('civil_dept_metadata_enc', encryptData(transactionMetadata));
-                localStorage.setItem('civil_dept_budget_plans_enc', encryptData(budgetPlans));
-                localStorage.setItem('civil_dept_audit_logs_enc', encryptData(auditLogs));
-                localStorage.setItem('civil_dept_system_config_enc', encryptData(systemConfig));
-                localStorage.setItem('civil_dept_sync_queue_enc', encryptData(syncQueue));
-                localStorage.setItem('civil_dept_failed_sync_enc', encryptData(failedSyncQueue));
+                getLocalPayloads().forEach(([key, data]) => localStorage.setItem(key, encryptData(data)));
             } catch (e) {
                 showToast('ไม่สามารถบันทึกข้อมูลได้: กรุณาเข้าสู่ระบบใหม่', 'error');
             }
         }
+
+        // --- PIN (เก็บแบบ PBKDF2 + salt แยกแต่ละเครื่อง) ---
+        function pbkdf2Hex(pin, salt) {
+            return CryptoJS.PBKDF2(pin, salt, { keySize: 256 / 32, iterations: 10000, hasher: CryptoJS.algo.SHA256 }).toString();
+        }
+
+        async function verifyPin(pin) {
+            const stored = localStorage.getItem(PIN_HASH_KEY);
+            if (stored && stored.startsWith('pbkdf2$')) {
+                const [, salt, hash] = stored.split('$');
+                return pbkdf2Hex(pin, salt) === hash;
+            }
+            return (await hashSHA256(pin)) === DEFAULT_PIN_HASH;
+        }
+
+        function isUsingDefaultPin() { return !localStorage.getItem(PIN_HASH_KEY); }
+
+        async function changePin() {
+            const cur = document.getElementById('pin-current-input');
+            const nw = document.getElementById('pin-new-input');
+            const cf = document.getElementById('pin-confirm-input');
+            const oldPin = cur.value, newPin = nw.value;
+            if (!userPin) return showToast('กรุณาเข้าสู่ระบบก่อน', 'error');
+            if (oldPin !== userPin || !(await verifyPin(oldPin))) return showToast('PIN ปัจจุบันไม่ถูกต้อง', 'error');
+            if (!/^\d{4,12}$/.test(newPin)) return showToast('PIN ใหม่ต้องเป็นตัวเลข 4–12 หลัก', 'error');
+            if (newPin !== cf.value) return showToast('ยืนยัน PIN ใหม่ไม่ตรงกัน', 'error');
+            if (newPin === oldPin) return showToast('PIN ใหม่ต้องไม่ซ้ำกับ PIN เดิม', 'error');
+
+            // เก็บสำเนาข้อมูลที่เข้ารหัสด้วย PIN เดิมไว้ เพื่อคืนค่าได้ทันทีถ้ามีปัญหา
+            const payloads = getLocalPayloads();
+            const backup = payloads.map(([key]) => [key, localStorage.getItem(key)]);
+            const backupHash = localStorage.getItem(PIN_HASH_KEY);
+            try {
+                // เข้ารหัสใหม่ด้วย PIN ใหม่ แล้วถอดกลับมาเทียบว่าตรงกับข้อมูลเดิมทุกชุดก่อนบันทึก
+                const reEncrypted = payloads.map(([key, data]) => {
+                    const enc = CryptoJS.AES.encrypt(JSON.stringify(data), newPin).toString();
+                    const back = CryptoJS.AES.decrypt(enc, newPin).toString(CryptoJS.enc.Utf8);
+                    if (back !== JSON.stringify(data)) throw new Error('verify failed: ' + key);
+                    return [key, enc];
+                });
+                const salt = CryptoJS.lib.WordArray.random(16).toString();
+                const newHash = `pbkdf2$${salt}$${pbkdf2Hex(newPin, salt)}`;
+                reEncrypted.forEach(([key, enc]) => localStorage.setItem(key, enc));
+                localStorage.setItem(PIN_HASH_KEY, newHash);
+                userPin = newPin;
+                // ตรวจซ้ำจากที่บันทึกจริง
+                const ok = reEncrypted.every(([key]) => decryptData(localStorage.getItem(key)) !== null) && await verifyPin(newPin);
+                if (!ok) throw new Error('post-save verify failed');
+            } catch (e) {
+                backup.forEach(([key, val]) => { if (val === null) localStorage.removeItem(key); else localStorage.setItem(key, val); });
+                if (backupHash === null) localStorage.removeItem(PIN_HASH_KEY); else localStorage.setItem(PIN_HASH_KEY, backupHash);
+                userPin = oldPin;
+                return showToast('เปลี่ยน PIN ไม่สำเร็จ ข้อมูลยังเป็นแบบเดิม (PIN เดิมยังใช้ได้)', 'error');
+            }
+            cur.value = ''; nw.value = ''; cf.value = '';
+            addAuditLog('เปลี่ยน PIN ของเครื่องนี้', null, '');
+            saveToLocal(); renderAuditLogs(); updatePinNotice();
+            showToast('เปลี่ยน PIN สำเร็จ (มีผลกับเครื่องนี้)', 'success');
+        }
+
+        function updatePinNotice() {
+            const el = document.getElementById('pin-default-notice');
+            if (el) el.classList.toggle('hidden', !isUsingDefaultPin());
+        }
+
+        // ถ้าเปลี่ยน PIN จากแท็บอื่น ให้แท็บนี้ออกจากระบบ ป้องกันการบันทึกทับด้วย PIN เก่า
+        window.addEventListener('storage', (e) => {
+            if (e.key === PIN_HASH_KEY && userPin) {
+                userPin = '';
+                sessionStorage.removeItem('civil_dept_auth');
+                location.reload();
+            }
+        });
 
         function loadFromLocal() {
             const encTransactions = localStorage.getItem('civil_dept_transactions_enc');
@@ -1690,7 +1791,8 @@
         // --- 5. Data Synchronization (Optimistic UI + Background FIFO Queue) ---
         function isPermanentSyncError(msg) {
             const text = String(msg || '').toLowerCase();
-            return text.includes('transaction not found') || text.includes('duplicate transaction id') || text.includes('unknown action') || text.includes('invalid') || text.includes('unauthorized');
+            return text.includes('transaction not found') || text.includes('duplicate transaction id') || text.includes('unknown action') || text.includes('invalid');
+            // 'unauthorized' ไม่นับเป็นถาวร: เก็บไว้ในคิวรอจนกว่าจะใส่ Token ที่ถูกต้อง แล้วส่งต่อได้
         }
 
         function replaySyncQueueOnTransactions(serverList) {
@@ -1923,7 +2025,7 @@
             try {
                 if (shouldBlock) showLoading(true);
                 updateSyncUI('loading', 'กำลังซิงค์ข้อมูล...');
-                const response = await fetch(`${cloudUrl}?token=${encodeURIComponent(authToken)}`);
+                const response = await fetchCloudData(cloudUrl, authToken);
                 if (!response.ok) {
                     updateSyncUI('error', `Cloud Offline (HTTP ${response.status})`);
                     updateCategories(); updateFilterGroups();
@@ -1965,7 +2067,7 @@
                     if (syncQueue.length > 0) processSyncQueue();
                     else updateSyncQueueBanner();
                 } else {
-                    updateSyncUI('error', data.message || 'Token ไม่ถูกต้อง');
+                    updateSyncUI('error', /unauthorized/i.test(data.message || '') ? 'Token ไม่ถูกต้อง: ใส่ Token ใหม่ที่ ตั้งค่าระบบ' : (data.message || 'Token ไม่ถูกต้อง'));
                     updateCategories(); updateFilterGroups();
                     render(); renderCategoryManager(); renderBudgetPlans(); renderAuditLogs(); syncSettingsInputs();
                     updateSyncQueueBanner();
@@ -2055,14 +2157,15 @@
                 return;
             }
             const input = document.getElementById('pin-input').value;
-            const hashedInput = await hashSHA256(input);
-            if (hashedInput === PIN_HASH) {
+            if (await verifyPin(input)) {
                 loginAttempts = 0;
                 userPin = input;
                 sessionStorage.setItem('civil_dept_auth', 'true');
                 document.getElementById('login-error').classList.add('hidden');
                 checkLogin();
-                showToast('เข้าสู่ระบบสำเร็จ');
+                updatePinNotice();
+                if (isUsingDefaultPin()) showToast('เข้าสู่ระบบสำเร็จ • ยังใช้ PIN เริ่มต้น แนะนำให้เปลี่ยนที่ ตั้งค่าระบบ', 'error');
+                else showToast('เข้าสู่ระบบสำเร็จ');
             } else {
                 loginAttempts++;
                 if (loginAttempts >= 5) {
@@ -2904,6 +3007,7 @@
         }
 
         function syncSettingsInputs() {
+            updatePinNotice();
             const cloudUrlInput = document.getElementById('cloud-url-input');
             const cloudTokenInput = document.getElementById('cloud-token-input');
             if (cloudUrlInput) cloudUrlInput.value = getCloudUrl();
@@ -2968,7 +3072,7 @@
 
             try {
                 const startTime = Date.now();
-                const res = await fetch(`${testUrl}?token=${encodeURIComponent(testToken)}`);
+                const res = await fetchCloudData(testUrl, testToken);
                 const duration = Date.now() - startTime;
                 
                 if (!res.ok) {
@@ -3240,7 +3344,7 @@
                     </div>
                     <div>
                         <label class="block text-xs font-medium text-gray-500 mb-1">Security Token (รหัสลับยืนยันความปลอดภัย)</label>
-                        <input id="cloud-token-input" type="text" class="w-full rounded-xl px-3 py-2 text-xs font-mono" placeholder="civil_dept_secret_2024">
+                        <input id="cloud-token-input" type="text" class="w-full rounded-xl px-3 py-2 text-xs font-mono" placeholder="วาง Token ที่ได้จาก Apps Script (setNewSecretToken)">
                     </div>
                     <div class="flex gap-2 pt-1">
                         <button onclick="saveCloudSettings()" class="flex-1 bg-sky-600 hover:bg-sky-700 text-white px-3 py-2 rounded-xl text-xs font-medium transition shadow"><i class="fa-solid fa-floppy-disk mr-1"></i> บันทึก URL</button>
@@ -3259,6 +3363,24 @@
                         <p class="text-[10px] text-amber-600 dark:text-amber-400">หมายเหตุ: ลิงก์นี้มี Token เชื่อมต่อ โปรดส่งเฉพาะในอุปกรณ์ของคุณเท่านั้น</p>
                     </div>
                     <div id="cloud-test-result" class="hidden text-xs p-3 rounded-xl"></div>
+                </div>
+            </div>
+
+            <div class="mx-5 border-t dark:border-gray-700"></div>
+
+            <!-- Section: เปลี่ยน PIN -->
+            <div class="settings-section">
+                <div class="flex items-center gap-2 mb-3">
+                    <div class="w-7 h-7 rounded-lg bg-rose-100 dark:bg-rose-900/40 flex items-center justify-center"><i class="fa-solid fa-key text-rose-600 text-sm"></i></div>
+                    <h3 class="font-bold text-gray-800 dark:text-gray-100">เปลี่ยน PIN เข้าสู่ระบบ (เครื่องนี้)</h3>
+                </div>
+                <p id="pin-default-notice" class="hidden mb-3 text-[11px] p-2.5 rounded-lg bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"><i class="fa-solid fa-triangle-exclamation mr-1"></i> เครื่องนี้ยังใช้ PIN เริ่มต้น (1234) แนะนำให้เปลี่ยน</p>
+                <div class="space-y-2">
+                    <input id="pin-current-input" type="password" inputmode="numeric" autocomplete="current-password" class="w-full rounded-xl px-3 py-2 text-sm" placeholder="PIN ปัจจุบัน">
+                    <input id="pin-new-input" type="password" inputmode="numeric" autocomplete="new-password" class="w-full rounded-xl px-3 py-2 text-sm" placeholder="PIN ใหม่ (ตัวเลข 4–12 หลัก)">
+                    <input id="pin-confirm-input" type="password" inputmode="numeric" autocomplete="new-password" class="w-full rounded-xl px-3 py-2 text-sm" placeholder="ยืนยัน PIN ใหม่">
+                    <button type="button" onclick="changePin()" class="w-full bg-rose-600 hover:bg-rose-700 text-white px-3 py-2 rounded-xl text-xs font-medium transition shadow"><i class="fa-solid fa-key mr-1"></i> เปลี่ยน PIN</button>
+                    <p class="text-[11px] text-gray-400">ข้อมูลในเครื่องจะถูกเข้ารหัสใหม่ด้วย PIN ใหม่ • PIN แยกกันแต่ละเครื่อง/เบราว์เซอร์ • ถ้าลืม PIN ข้อมูลที่ยังไม่ขึ้น Cloud ในเครื่องนี้จะเปิดไม่ได้</p>
                 </div>
             </div>
 

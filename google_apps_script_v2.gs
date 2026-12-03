@@ -7,8 +7,51 @@
  * - สร้าง Budgets และ AuditLog เพิ่มโดยไม่แก้แถวรายการเดิม
  */
 
-const SECRET_TOKEN = 'civil_dept_secret_2024';
+// Token เดิม ใช้ได้เฉพาะช่วงที่ยังไม่ได้สร้าง Token ใหม่ (ยังไม่ได้รัน setNewSecretToken)
+// เมื่อสร้าง Token ใหม่แล้ว Token นี้จะใช้ไม่ได้อีก
+const LEGACY_SECRET_TOKEN = 'civil_dept_secret_2024';
 const SCHEMA_VERSION = 2;
+
+/** Token จริงเก็บใน Script Properties (ไม่อยู่ในโค้ด) */
+function getSecretToken_() {
+  return PropertiesService.getScriptProperties().getProperty('SECRET_TOKEN') || LEGACY_SECRET_TOKEN;
+}
+
+function isAuthorized_(token) {
+  const expected = getSecretToken_();
+  const given = String(token || '');
+  if (given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * รันฟังก์ชันนี้ 1 ครั้งจากหน้า Apps Script Editor (เลือกฟังก์ชัน > Run)
+ * จะสร้าง Token ใหม่แบบสุ่ม เก็บใน Script Properties และแสดงใน Execution log
+ * นำ Token ที่ได้ไปใส่ในหน้า "ตั้งค่าระบบ > Security Token" ของแอป แล้วส่งต่อมือถือด้วย QR Code
+ */
+function setNewSecretToken() {
+  const token = 'cd_' + Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 16);
+  PropertiesService.getScriptProperties().setProperty('SECRET_TOKEN', token);
+  Logger.log('Token ใหม่ (คัดลอกไปใส่ในแอป): ' + token);
+  return token;
+}
+
+/** ข้อมูลทั้งหมดสำหรับแอป (ใช้ทั้ง GET แบบเดิม และ POST action=getData แบบใหม่) */
+function buildDataResponse_() {
+  const sheets = ensureSheets_();
+  return {
+    status: 'success',
+    schemaVersion: SCHEMA_VERSION,
+    transactions: readTransactions_(sheets.transactions),
+    budget: parseNumber_(sheets.config.getRange('A1').getValue()),
+    openingBalance: parseNumber_(getConfigValue_(sheets.config, 'openingBalance')),
+    defaultUser: String(getConfigValue_(sheets.config, 'defaultUser') || ''),
+    budgetPlans: readObjects_(sheets.budgets, BUDGET_HEADERS),
+    auditLogs: readObjects_(sheets.audit, AUDIT_HEADERS).slice(-200).reverse()
+  };
+}
 
 const CORE_HEADERS = ['id','date','type','details','category','amount'];
 const META_HEADERS = [
@@ -22,19 +65,9 @@ const BUDGET_HEADERS = ['id','fiscalYear','month','project','fundSource','catego
 const AUDIT_HEADERS = ['id','timestamp','action','transactionId','referenceNo','user','reason','snapshot'];
 
 function doGet(e) {
-  if (!e || e.parameter.token !== SECRET_TOKEN) return response_({ status: 'error', message: 'Unauthorized' });
+  if (!e || !isAuthorized_(e.parameter.token)) return response_({ status: 'error', message: 'Unauthorized' });
   try {
-    const sheets = ensureSheets_();
-    return response_({
-      status: 'success',
-      schemaVersion: SCHEMA_VERSION,
-      transactions: readTransactions_(sheets.transactions),
-      budget: parseNumber_(sheets.config.getRange('A1').getValue()),
-      openingBalance: parseNumber_(getConfigValue_(sheets.config, 'openingBalance')),
-      defaultUser: String(getConfigValue_(sheets.config, 'defaultUser') || ''),
-      budgetPlans: readObjects_(sheets.budgets, BUDGET_HEADERS),
-      auditLogs: readObjects_(sheets.audit, AUDIT_HEADERS).slice(-200).reverse()
-    });
+    return response_(buildDataResponse_());
   } catch (err) {
     return response_({ status: 'error', message: String(err) });
   }
@@ -44,7 +77,9 @@ function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
     const request = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (request.token !== SECRET_TOKEN) return response_({ status: 'error', message: 'Unauthorized' });
+    if (!isAuthorized_(request.token)) return response_({ status: 'error', message: 'Unauthorized' });
+    // อ่านข้อมูลผ่าน POST เพื่อไม่ให้ Token ไปอยู่ใน URL / log (ไม่ต้องล็อก เพราะไม่เขียนข้อมูล)
+    if (String(request.action || '') === 'getData') return response_(buildDataResponse_());
     lock.waitLock(30000);
     const sheets = ensureSheets_();
     const action = String(request.action || '');
