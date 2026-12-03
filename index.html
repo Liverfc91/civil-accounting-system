@@ -755,7 +755,8 @@
             <span id="sync-queue-banner-text"></span>
             <div class="flex items-center gap-2">
                 <button id="sync-queue-retry-btn" type="button" onclick="retryFailedSyncQueue()" class="px-3 py-1.5 rounded-lg bg-white/80 dark:bg-gray-800 text-gray-800 dark:text-gray-100 font-semibold border border-current/20 hover:opacity-90 transition">ซิงค์ตอนนี้</button>
-                <button type="button" onclick="dismissFailedSyncQueue()" class="px-2 py-1.5 rounded-lg opacity-70 hover:opacity-100" title="ซ่อนแจ้งเตือนที่ผิดพลาด"><i class="fa-solid fa-xmark"></i></button>
+                <button id="sync-queue-discard-btn" type="button" onclick="discardFailedSyncQueue()" class="hidden px-2 py-1.5 rounded-lg opacity-70 hover:opacity-100" title="ทิ้งรายการที่ซิงค์ไม่สำเร็จ (ต้องยืนยัน)"><i class="fa-solid fa-trash-can"></i></button>
+                <button type="button" onclick="dismissFailedSyncQueue()" class="px-2 py-1.5 rounded-lg opacity-70 hover:opacity-100" title="ซ่อนแจ้งเตือนชั่วคราว (ไม่ลบข้อมูล)"><i class="fa-solid fa-xmark"></i></button>
             </div>
         </div>
 
@@ -1694,7 +1695,8 @@
 
         function replaySyncQueueOnTransactions(serverList) {
             let merged = Array.isArray(serverList) ? serverList.slice() : [];
-            syncQueue.forEach(item => {
+            // รวมรายการที่ซิงค์ไม่สำเร็จด้วย เพื่อไม่ให้หายจากหน้าจอหลังดึงข้อมูลจาก Cloud
+            failedSyncQueue.concat(syncQueue).forEach(item => {
                 if (item.action === 'addTransaction' && item.payload && item.payload.transaction) {
                     const tx = normalizeTransaction(item.payload.transaction);
                     const idx = merged.findIndex(t => t.id === tx.id);
@@ -1717,12 +1719,16 @@
             const bannerText = document.getElementById('sync-queue-banner-text');
             const retryBtn = document.getElementById('sync-queue-retry-btn');
             if (!banner || !bannerText) return;
-            if (!syncQueue.length && !failedSyncQueue.length) {
+            if (failedSyncQueue.length < failedBannerHiddenCount) failedBannerHiddenCount = failedSyncQueue.length;
+            const showFailed = failedSyncQueue.length > failedBannerHiddenCount;
+            if (!syncQueue.length && !showFailed) {
                 banner.classList.add('hidden');
                 return;
             }
             banner.classList.remove('hidden');
-            if (failedSyncQueue.length) {
+            const discardBtn = document.getElementById('sync-queue-discard-btn');
+            if (discardBtn) discardBtn.classList.toggle('hidden', !showFailed);
+            if (showFailed) {
                 banner.className = 'mb-4 px-4 py-3 rounded-2xl bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300';
                 bannerText.innerHTML = `<i class="fa-solid fa-circle-exclamation mr-1.5"></i> มี ${failedSyncQueue.length} รายการซิงค์ไม่สำเร็จ (${escapeHtml(failedSyncQueue[0].error || 'ข้อผิดพลาด')})`;
                 if (retryBtn) retryBtn.classList.remove('hidden');
@@ -1773,6 +1779,32 @@
             processSyncQueue();
         }
 
+        // ใช้เทียบว่ารายการที่นำเข้าเหมือนรายการเดิมทุกช่องหรือไม่ (ไม่สนใจช่องว่าง/undefined)
+        function transactionFingerprint(t) {
+            const keys = ['id','date','type','details','category','amount'].concat(ADVANCED_FIELDS.map(f => f.key));
+            return JSON.stringify(keys.map(k => {
+                const v = t ? t[k] : '';
+                return v === undefined || v === null ? '' : String(v).trim();
+            }));
+        }
+
+        // เพิ่มหลายรายการเข้าคิวในครั้งเดียว (บันทึกลงเครื่องครั้งเดียว ไม่ช้าเมื่อนำเข้าจำนวนมาก)
+        function enqueueSyncBatch(items) {
+            const stamp = Date.now();
+            items.forEach((item, i) => {
+                syncQueue.push({
+                    queueId: `${stamp}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+                    action: item.action,
+                    payload: item.payload,
+                    createdAt: new Date().toISOString(),
+                    retryCount: 0
+                });
+            });
+            saveToLocal();
+            updateSyncQueueBanner();
+            if (items.length) processSyncQueue();
+        }
+
         async function sendSyncRequest(action, payload) {
             const cloudUrl = getCloudUrl();
             const authToken = getAuthToken();
@@ -1813,6 +1845,14 @@
                         syncQueue.shift();
                         saveToLocal();
                         updateSyncQueueBanner();
+                    } else if (res.permanent && !current.converted && current.payload?.transaction && (
+                        (current.action === 'addTransaction' && /duplicate transaction id/i.test(res.error || '')) ||
+                        (current.action === 'editTransaction' && /transaction not found/i.test(res.error || '')))) {
+                        // Cloud มีรายการนี้อยู่แล้ว (หรือยังไม่มี) → สลับเป็นแก้ไข/เพิ่ม แล้วลองใหม่ 1 ครั้ง แทนการทิ้ง
+                        current.action = current.action === 'addTransaction' ? 'editTransaction' : 'addTransaction';
+                        current.converted = true;
+                        saveToLocal();
+                        continue;
                     } else if (res.permanent) {
                         syncQueue.shift();
                         failedSyncQueue.push({ ...current, error: res.error || 'Error' });
@@ -1841,6 +1881,7 @@
                 while (failedSyncQueue.length) {
                     const item = failedSyncQueue.shift();
                     delete item.error;
+                    delete item.converted;
                     syncQueue.push(item);
                 }
                 saveToLocal();
@@ -1848,10 +1889,24 @@
             processSyncQueue();
         }
 
+        // ปุ่ม ✕ = ซ่อนแจ้งเตือนชั่วคราวเท่านั้น (ไม่ลบรายการ) จะแสดงอีกเมื่อมีรายการผิดพลาดเพิ่มหรือเปิดแอปใหม่
+        let failedBannerHiddenCount = 0;
         function dismissFailedSyncQueue() {
-            failedSyncQueue = [];
-            saveToLocal();
+            failedBannerHiddenCount = failedSyncQueue.length;
             updateSyncQueueBanner();
+        }
+
+        // ทิ้งรายการที่ซิงค์ไม่สำเร็จจริง ๆ ต้องยืนยันก่อน เพราะข้อมูลที่ยังไม่ขึ้น Cloud จะหายเมื่อซิงค์ครั้งถัดไป
+        function discardFailedSyncQueue() {
+            if (!failedSyncQueue.length) return;
+            openConfirmModal(`ทิ้ง ${failedSyncQueue.length} รายการที่ซิงค์ไม่สำเร็จ? รายการเหล่านี้ยังไม่อยู่ใน Google Sheets และจะหายไปเมื่อซิงค์ครั้งถัดไป (แนะนำให้ Export CSV เก็บไว้ก่อน)`, () => {
+                addAuditLog('ทิ้งรายการที่ซิงค์ไม่สำเร็จ', null, `${failedSyncQueue.length} รายการ`);
+                failedSyncQueue = [];
+                failedBannerHiddenCount = 0;
+                saveToLocal();
+                updateSyncQueueBanner();
+                renderAuditLogs();
+            });
         }
 
         async function fetchFromGoogle() {
@@ -2824,10 +2879,23 @@
                     openConfirmModal(`นำเข้าข้อมูล ${newItems.length} รายการ?`, () => {
                         const map = new Map();
                         transactions.forEach(t => map.set(t.id, t));
-                        newItems.forEach(t => { map.set(t.id, t); rememberMetadata(t); });
-                        transactions = Array.from(map.values()).sort((a, b) => new Date(b.date) - new Date(a.date));
-                        addAuditLog('นำเข้าข้อมูล CSV', null, `${newItems.length} รายการ`);
-                        saveToLocal(); render(); renderAuditLogs(); showToast('นำเข้าสำเร็จ (เก็บในเครื่องและรอการตรวจสอบก่อนส่งขึ้น Cloud)');
+                        // แยกรายการใหม่ / รายการที่มีอยู่แล้วแต่ข้อมูลเปลี่ยน / รายการซ้ำเดิมทุกอย่าง
+                        // แล้วส่งเข้าคิวซิงค์ เพื่อไม่ให้ข้อมูลที่นำเข้าหายเมื่อดึงข้อมูลจาก Cloud ครั้งถัดไป
+                        let added = 0, updated = 0, unchanged = 0;
+                        const queueItems = [];
+                        newItems.forEach(t => {
+                            const existing = map.get(t.id);
+                            if (existing && transactionFingerprint(existing) === transactionFingerprint(t)) { unchanged++; return; }
+                            map.set(t.id, t);
+                            rememberMetadata(t);
+                            if (existing) { updated++; queueItems.push({ action: 'editTransaction', payload: { transaction: t } }); }
+                            else { added++; queueItems.push({ action: 'addTransaction', payload: { transaction: t } }); }
+                        });
+                        transactions = Array.from(map.values()).sort((a, b) => (new Date(b.date) - new Date(a.date)) || String(b.id).localeCompare(String(a.id)));
+                        addAuditLog('นำเข้าข้อมูล CSV', null, `ใหม่ ${added} • แก้ไข ${updated} • ซ้ำเดิม ${unchanged} รายการ`);
+                        enqueueSyncBatch(queueItems);
+                        render(); renderAuditLogs();
+                        showToast(`นำเข้าสำเร็จ: ใหม่ ${added} • แก้ไข ${updated} • ซ้ำเดิม ${unchanged} (กำลังส่งขึ้น Cloud)`, 'success');
                     });
                 } catch (err) { showToast('ไฟล์ไม่ถูกต้อง', 'error'); }
                 event.target.value = '';
