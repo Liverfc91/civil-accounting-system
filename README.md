@@ -3,7 +3,9 @@
 ระบบบริหารจัดการบัญชี รายรับ-รายจ่าย งบประมาณ และการกระทบยอดธนาคาร สำหรับแผนกวิชาช่างโยธา (รองรับทั้งคอมพิวเตอร์และมือถือ/PWA โดยคงโครงสร้าง Google Sheets Schema v2 เดิมไว้ 100%)
 
 ## โครงสร้างโปรเจกต์
-- `index.html` และ `index_บัญชีแผนก_Dev..html`: เว็บแอปพลิเคชัน Frontend (Optimistic UI, Sync Queue, Inline Calculator `+ - × ÷ =`, Quick Edit, Mobile Bottom Nav, PWA)
+- `index.html`: เว็บแอปพลิเคชัน Frontend **ไฟล์หลักไฟล์เดียว — แก้ไขที่ไฟล์นี้เท่านั้น** (Optimistic UI, Sync Queue, Inline Calculator `+ - × ÷ =`, Quick Edit, Mobile Bottom Nav, PWA)
+- `index_บัญชีแผนก_Dev..html`: หน้าพาไป `index.html` อัตโนมัติ (เก็บไว้ให้ลิงก์/บุ๊กมาร์กเดิมยังใช้ได้)
+- `archive/`: ไฟล์เวอร์ชันเก่า เก็บไว้อ้างอิง ไม่ได้ใช้งาน
 - `manifest.webmanifest` และ `sw.js`: ไฟล์ตั้งค่า PWA สำหรับปักหมุดลงหน้าจอมือถือ
 - `google_apps_script_v2.gs`: Google Apps Script Backend (API เชื่อมต่อกับ Google Sheets Schema v2)
 - `LOGO-web.png`: โลโก้แผนก/ระบบ
